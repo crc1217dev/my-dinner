@@ -26,6 +26,17 @@ test('validates object and string recommendation responses', () => {
   assert.throws(() => parseRecommendation({ response: { menu: '김치찌개' } }), /Invalid recommendation field/);
 });
 
+test('normalizes alternate field names, arrays and overlong text', () => {
+  const result = parseRecommendation({ response: {
+    menu_name: dinner.menu, menu_description: '가'.repeat(501),
+    recommendation_reason: dinner.reason, side_dish: ['밥', '계란말이'],
+    image_prompt: dinner.imagePrompt,
+  } });
+  assert.equal(result.description.length, 500);
+  assert.equal(result.pairing, '밥, 계란말이');
+  assert.equal(result.imagePrompt, dinner.imagePrompt);
+});
+
 test('checks image type and rejects invalid responses', () => {
   assert.equal(decodeImage({ image: jpeg }).extension, 'jpg');
   assert.equal(decodeImage({ image: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64') }).extension, 'png');
@@ -80,4 +91,53 @@ test('AI image failure prevents commits and issues', async () => {
       : json({ success: false }, 429),
   }), /HTTP 429/);
   assert.equal(count, 2);
+});
+
+test('missing description triggers another recommendation before image generation', async () => {
+  const calls = [];
+  const { description, ...incomplete } = dinner;
+  const responses = [
+    json({ success: true, result: { response: incomplete } }),
+    json({ success: true, result: { response: dinner } }),
+    json({ success: true, result: { image: jpeg } }),
+    json({ commit: { sha } }, 201),
+    json({ html_url: 'https://github.com/owner/repo/issues/2' }, 201),
+  ];
+  await run({ env, now, fetcher: async (url) => {
+    calls.push(url);
+    return responses.shift();
+  } });
+  assert.equal(calls.length, 5);
+  assert.ok(calls[0].endsWith(TEXT_MODEL));
+  assert.ok(calls[1].endsWith(TEXT_MODEL));
+  assert.ok(calls[2].endsWith(IMAGE_MODEL));
+});
+
+test('partial recommendation still makes an issue after bounded retries', async () => {
+  const partial = { menu: dinner.menu, imagePrompt: dinner.imagePrompt };
+  const responses = [
+    ...Array.from({ length: 3 }, () => json({ success: true, result: { response: partial } })),
+    json({ success: true, result: { image: jpeg } }),
+    json({ commit: { sha } }, 201),
+    json({ html_url: 'https://github.com/owner/repo/issues/3' }, 201),
+  ];
+  const calls = [];
+  await run({ env, now, fetcher: async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return responses.shift();
+  } });
+  assert.equal(calls.length, 6);
+  assert.ok(calls[3].body.prompt.includes(dinner.imagePrompt));
+  assert.ok(calls[5].body.title.includes(dinner.menu));
+  assert.ok(!calls[5].body.body.includes('메뉴 소개'));
+});
+
+test('three unusable responses stop without image generation', async () => {
+  let count = 0;
+  await assert.rejects(run({ env, now, fetcher: async (url) => {
+    assert.ok(url.endsWith(TEXT_MODEL));
+    count++;
+    return json({ success: true, result: { response: 'not JSON' } });
+  } }), /after 3 attempts/);
+  assert.equal(count, 3);
 });

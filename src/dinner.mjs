@@ -7,11 +7,11 @@ export const IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 const schema = {
   type: 'object',
   properties: {
-    menu: { type: 'string' },
-    description: { type: 'string' },
-    reason: { type: 'string' },
-    pairing: { type: 'string' },
-    imagePrompt: { type: 'string' },
+    menu: { type: 'string', description: '한국어 음식 이름 하나' },
+    description: { type: 'string', description: '음식의 특징을 소개하는 한국어 문장' },
+    reason: { type: 'string', description: '메뉴 추천 이유를 설명하는 한국어 문장' },
+    pairing: { type: 'string', description: '한국어 곁들임 메뉴 이름' },
+    imagePrompt: { type: 'string', description: '같은 음식의 사진을 묘사하는 영어 프롬프트' },
   },
   required: ['menu', 'description', 'reason', 'pairing', 'imagePrompt'],
   additionalProperties: false,
@@ -25,24 +25,41 @@ export function koreaDate(now = new Date()) {
   return [get('year'), get('month'), get('day')].join('-');
 }
 
-export function parseRecommendation(result) {
+export function parseRecommendation(result, { allowPartial = false } = {}) {
   let value = result?.response;
   if (typeof value === 'string') {
     // 일부 API 응답은 JSON 객체 대신 문자열로 반환된다.
-    value = JSON.parse(value.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+    try {
+      value = JSON.parse(value.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+    } catch {
+      throw new Error('Workers AI returned an invalid recommendation JSON.');
+    }
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Workers AI returned an invalid recommendation.');
   }
 
+  const aliases = {
+    menu: ['menu', 'menuName', 'menu_name', 'name', '메뉴'],
+    description: ['description', 'menuDescription', 'menu_description', '소개', '설명'],
+    reason: ['reason', 'recommendationReason', 'recommendation_reason', '추천 이유'],
+    pairing: ['pairing', 'sideDish', 'side_dish', '곁들임 메뉴'],
+    imagePrompt: ['imagePrompt', 'image_prompt', '이미지 프롬프트'],
+  };
   const fields = {};
   for (const [key, max] of Object.entries({
     menu: 80, description: 500, reason: 500, pairing: 300, imagePrompt: 1500,
   })) {
-    if (typeof value[key] !== 'string' || !value[key].trim() || value[key].trim().length > max) {
+    const text = aliases[key]
+      .map((alias) => value[alias])
+      .map((field) => Array.isArray(field)
+        ? field.filter((item) => typeof item === 'string').join(', ')
+        : field)
+      .find((field) => typeof field === 'string' && field.trim());
+    if (!text && (!allowPartial || key === 'menu')) {
       throw new Error('Invalid recommendation field: ' + key);
     }
-    fields[key] = value[key].trim().replace(/\s+/g, ' ');
+    fields[key] = text ? text.trim().replace(/\s+/g, ' ').slice(0, max) : '';
   }
   return fields;
 }
@@ -78,15 +95,11 @@ export function buildIssue(date, dinner, imageUrl) {
       '',
       '![AI가 생성한 오늘의 저녁 메뉴 이미지](' + imageUrl + ')',
       '',
-      '### 메뉴 소개',
-      markdownText(dinner.description),
-      '',
-      '### 오늘의 추천 이유',
-      markdownText(dinner.reason),
-      '',
-      '### 곁들이면 좋은 메뉴',
-      markdownText(dinner.pairing),
-      '',
+      ...[
+        ['메뉴 소개', dinner.description],
+        ['오늘의 추천 이유', dinner.reason],
+        ['곁들이면 좋은 메뉴', dinner.pairing],
+      ].flatMap(([heading, value]) => value ? ['### ' + heading, markdownText(value), ''] : []),
       '---',
       'Cloudflare Workers AI로 자동 생성한 추천 및 이미지입니다.',
     ].join('\n'),
@@ -148,21 +161,52 @@ export async function run({ env = process.env, fetcher = fetch, now = new Date()
   }
 
   console.log('Generating menu for ' + date + ' (KST)...');
-  const dinner = parseRecommendation(await ai(TEXT_MODEL, {
-    messages: [
-      {
-        role: 'system',
-        content: '당신은 저녁 메뉴 추천 도우미입니다. 한국에서 쉽게 먹거나 준비할 수 있는 실제 저녁 요리 한 가지를 추천합니다. 한식, 중식, 일식, 양식 등 다양하게 선택하세요. menu(요리 이름), description(음식 설명), reason(추천 이유), pairing(곁들임 메뉴)은 자연스러운 한국어로 간결하게 작성합니다. imagePrompt는 정확히 해당 요리를 묘사하는 영어 음식 사진 프롬프트입니다. 링크, 마크다운, 가격 추정, 의료 및 영양 관련 주장은 포함하지 마세요.',
-      },
-      { role: 'user', content: date + ' 저녁 메뉴 한 가지를 추천해 주세요. 선택용 난수: ' + randomInt(1, 1_000_000) },
-    ],
-    response_format: { type: 'json_schema', json_schema: schema },
-    max_tokens: 800,
-    temperature: 0.9,
-  }));
+  let dinner;
+  let bestPartial;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const response = await ai(TEXT_MODEL, {
+      messages: [
+        {
+          role: 'system',
+          content: [
+            '당신은 저녁 메뉴 추천 도우미입니다. 한국에서 쉽게 먹거나 준비할 수 있는 실제 저녁 요리 한 가지를 추천합니다.',
+            '한식, 중식, 일식, 양식 등 다양하게 선택하세요.',
+            '반드시 아래 5개 영문 키가 모두 있는 JSON 객체 하나만 반환하세요. 키를 번역하거나 생략하지 마세요.',
+            '{"menu":"한국어 메뉴명","description":"한국어 음식 설명 1~2문장","reason":"한국어 추천 이유 1문장","pairing":"한국어 곁들임 메뉴","imagePrompt":"English description of the exact dish in a realistic food photograph"}',
+            '예시의 값은 실제 추천 내용으로 교체하세요. 각 값은 비어 있지 않은 문자열이어야 합니다.',
+            '링크, 마크다운, 가격 추정, 의료 및 영양 관련 주장은 포함하지 마세요.',
+          ].join('\n'),
+        },
+        { role: 'user', content: date + ' 저녁 메뉴 한 가지를 추천해 주세요. 선택용 난수: ' + randomInt(1, 1_000_000) },
+      ],
+      response_format: { type: 'json_schema', json_schema: schema },
+      max_tokens: 1024,
+      temperature: attempt === 1 ? 0.7 : 0.3,
+    });
+    try {
+      dinner = parseRecommendation(response);
+      break;
+    } catch (error) {
+      console.warn('Recommendation attempt ' + attempt + '/3: ' + error.message);
+      // 메뉴가 있으면 부분 응답도 보관한다. 가장 많은 정보가 들어 있는 응답을 사용한다.
+      try {
+        const partial = parseRecommendation(response, { allowPartial: true });
+        const score = (item) => Object.values(item).filter(Boolean).length;
+        if (!bestPartial || score(partial) > score(bestPartial)) bestPartial = partial;
+      } catch {
+        // 메뉴 자체가 없거나 JSON 파싱에 실패하면 다음 생성 시도로 넘어간다.
+      }
+    }
+  }
+  if (!dinner) {
+    if (!bestPartial) throw new Error('Workers AI failed to return a dinner menu after 3 attempts.');
+    console.warn('Using partial AI recommendation; missing optional sections will be omitted.');
+    dinner = bestPartial;
+  }
 
   console.log('Generating food image...');
-  const prompt = dinner.imagePrompt + '. Realistic appetizing food photography, natural lighting, plated dinner, no text, no watermark.';
+  const prompt = (dinner.imagePrompt || 'A food photograph of the dinner dish named ' + dinner.menu) +
+    '. Realistic appetizing food photography, natural lighting, plated dinner, no text, no watermark.';
   const image = decodeImage(await ai(IMAGE_MODEL, { prompt, steps: 4 }));
 
   // 공개 저장소의 불변 커밋 SHA에 연결해 이슈에서 이미지를 지속적으로 표시한다.

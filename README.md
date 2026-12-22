@@ -32,7 +32,7 @@ Cloudflare Workers AI와 GitHub Actions로 오늘의 저녁 메뉴를 추천하�
 
 ## 동작 방식
 
-1. 한국 시간(Asia/Seoul) 기준 날짜로 Llama 모델에 메뉴 추천을 요청합니다.
+1. 한국 시간(Asia/Seoul) 기준 날짜로 Llama 모델에 메뉴 추천을 요청합니다. 응답이 불완전하면 최대 3회까지 생성하고, 메뉴명이 있는 부분 응답을 사용할 때는 누락된 설명 항목만 생략합니다.
 2. 생성된 음식 설명을 바탕으로 FLUX.1 schnell에 이미지 1장을 요청합니다(4 steps).
 3. Base64 이미지 응답을 검사하고 `images/YYYY-MM-DD/<run-id>-<attempt>.jpg` (또는 .png)에 저장합니다.
 4. 저장된 커밋의 고정 이미지 URL을 이슈 본문에 삽입합니다.
